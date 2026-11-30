@@ -10,6 +10,7 @@ from hmcp.server.patient_context.audit import (
 from hmcp.server.patient_context.extension import (
     PatientContextConfig,
     PatientContextExtension,
+    TokenBinding,
 )
 from hmcp.server.patient_context.policy import (
     AccessDecision,
@@ -36,4 +37,5 @@ __all__ = [
     "PatientContextConfig",
     "PatientContextExtension",
     "SmartLaunchPolicy",
+    "TokenBinding",
 ]

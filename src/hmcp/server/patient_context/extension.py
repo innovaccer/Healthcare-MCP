@@ -9,8 +9,11 @@ call. Everything fails closed and every decision is audited.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 import secrets
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -63,6 +66,26 @@ _VALID_TOOL_SCOPES: frozenset[str] = frozenset(get_args(ToolPatientScope))
 _NOT_AUTHENTICATED_MESSAGE = "Request is not authenticated"
 
 
+_PURPOSE_RE = re.compile(r"[A-Z]{3,12}")
+
+
+@dataclass(frozen=True)
+class TokenBinding:
+    """How to read a patient binding from the caller's access token.
+
+    A gateway can hand an off-the-shelf MCP client a token (or API key) bound to
+    a single patient through a SMART-style ``patient`` claim. When
+    :class:`PatientContextConfig` carries a :class:`TokenBinding`, a
+    patient-scoped tool call that carries no context handle opens (or reuses) a
+    context for the patient named by the token, through the same policy and
+    audit path as an explicit ``hmcp/patientContext/open``.
+    """
+
+    patient_claim: str = "patient"
+    purpose_claim: str = "purpose_of_use"
+    default_purpose: str | None = None
+
+
 @dataclass
 class PatientContextConfig:
     """Configuration for :class:`PatientContextExtension`.
@@ -84,6 +107,7 @@ class PatientContextConfig:
     context_ttl_seconds: int = 3600
     default_tool_scope: ToolPatientScope = "patient"
     allow_unauthenticated: bool = False
+    token_binding: TokenBinding | None = None
 
     def __post_init__(self) -> None:
         if not (_MIN_TTL_SECONDS <= self.context_ttl_seconds <= _MAX_TTL_SECONDS):
@@ -169,15 +193,31 @@ class PatientContextExtension(Extension):
         super().__init__()
         self._config = config
         self._scope_for = scope_for
+        # One in-process lock per (client_id, subject, patient, purpose) so two
+        # simultaneous first token-bound calls create exactly one context. The
+        # mapping is weak-valued and no entry is ever removed explicitly: a lock
+        # is dropped only once no coroutine holds or awaits it. That is
+        # race-free because the get-or-create below contains no await (so it
+        # cannot interleave) and the local ``lock`` reference keeps the entry
+        # alive for the whole ``async with``; an eager ``pop`` after the block
+        # would instead let a third task create a fresh lock while a waiter
+        # still holds the old one. Keys hold patient references, so not
+        # retaining idle locks matters in a long-running gateway.
+        self._token_binding_locks: weakref.WeakValueDictionary[
+            tuple[str, str | None, str, str], asyncio.Lock
+        ] = weakref.WeakValueDictionary()
 
     # -- advertisement ---------------------------------------------------
 
     def settings(self) -> dict[str, Any]:
-        return {
+        settings: dict[str, Any] = {
             "revision": PATIENT_CONTEXT_REVISION,
             "contextTtlSeconds": self._config.context_ttl_seconds,
             "defaultToolScope": self._config.default_tool_scope,
         }
+        if self._config.token_binding is not None:
+            settings["tokenBinding"] = True
+        return settings
 
     def methods(self) -> Sequence[MethodBinding]:
         return [
@@ -272,13 +312,49 @@ class PatientContextExtension(Extension):
             )
 
         token = get_access_token()
+        context = await self._open_context(
+            principal=principal,
+            token=token,
+            patient=params.patient,
+            purpose_of_use=params.purpose_of_use,
+            encounter=params.encounter,
+            correlation_id=params.correlation_id,
+        )
+        return {
+            "contextId": context.context_id,
+            "status": context.status.value,
+            "expiresAt": context.expires_at.isoformat(),
+        }
+
+    async def _open_context(
+        self,
+        *,
+        principal: Principal,
+        token: Any,
+        patient: PatientRef,
+        purpose_of_use: str,
+        encounter: str | None = None,
+        correlation_id: str | None = None,
+        success_reason: str | None = None,
+        expires_at: datetime | None = None,
+    ) -> PatientContext:
+        """Open and store a context through the normal policy and audit path.
+
+        Shared by ``hmcp/patientContext/open`` and the token-bound interceptor
+        path so both run the same :meth:`AccessPolicy.authorize_open` call,
+        fail-closed handling and ``patient_context.open`` audit trail.
+        ``success_reason`` is recorded on the success audit event (``None`` for
+        an explicit open, ``"token_bound"`` when a token opened the context).
+        ``expires_at`` overrides the default ``now + context_ttl_seconds`` (used
+        to cap a token-bound context at the token's own expiry).
+        """
         unavailable: MCPError | None = None
         try:
             decision = await self._config.policy.authorize_open(
                 principal=principal,
                 token=token,
-                patient=params.patient,
-                purpose_of_use=params.purpose_of_use,
+                patient=patient,
+                purpose_of_use=purpose_of_use,
             )
         except Exception as exc:
             self._log_exception(exc)
@@ -287,8 +363,8 @@ class PatientContextExtension(Extension):
                 outcome="error",
                 principal=principal,
                 error_code=HMCPErrorCode.PATIENT_CONTEXT_UNAVAILABLE,
-                patient_reference=params.patient.reference,
-                purpose_of_use=params.purpose_of_use,
+                patient_reference=patient.reference,
+                purpose_of_use=purpose_of_use,
             )
             unavailable = hmcp_error(HMCPErrorCode.PATIENT_CONTEXT_UNAVAILABLE)
         if unavailable is not None:
@@ -301,27 +377,29 @@ class PatientContextExtension(Extension):
                 principal=principal,
                 error_code=HMCPErrorCode.PATIENT_NOT_AUTHORIZED,
                 reason=decision.reason,
-                patient_reference=params.patient.reference,
-                purpose_of_use=params.purpose_of_use,
+                patient_reference=patient.reference,
+                purpose_of_use=purpose_of_use,
             )
             raise hmcp_error(HMCPErrorCode.PATIENT_NOT_AUTHORIZED)
 
         now = datetime.now(timezone.utc)
+        if expires_at is None:
+            expires_at = now + timedelta(seconds=self._config.context_ttl_seconds)
         unavailable = None
         try:
             context = PatientContext(
                 context_id=CONTEXT_ID_PREFIX + secrets.token_urlsafe(32),
                 patient=PatientRef(
-                    reference=params.patient.reference,
+                    reference=patient.reference,
                     identifiers=decision.verified_identifiers,
                 ),
-                encounter=params.encounter,
-                purpose_of_use=params.purpose_of_use,
+                encounter=encounter,
+                purpose_of_use=purpose_of_use,
                 principal=principal,
                 status=ContextStatus.ACTIVE,
                 created_at=now,
-                expires_at=now + timedelta(seconds=self._config.context_ttl_seconds),
-                correlation_id=params.correlation_id,
+                expires_at=expires_at,
+                correlation_id=correlation_id,
             )
         except ValidationError as exc:
             self._log_exception(exc)
@@ -330,8 +408,8 @@ class PatientContextExtension(Extension):
                 outcome="error",
                 principal=principal,
                 error_code=HMCPErrorCode.PATIENT_CONTEXT_UNAVAILABLE,
-                patient_reference=params.patient.reference,
-                purpose_of_use=params.purpose_of_use,
+                patient_reference=patient.reference,
+                purpose_of_use=purpose_of_use,
             )
             unavailable = hmcp_error(HMCPErrorCode.PATIENT_CONTEXT_UNAVAILABLE)
         if unavailable is not None:
@@ -379,13 +457,10 @@ class PatientContextExtension(Extension):
             context_id=context.context_id,
             patient_reference=context.patient.reference,
             purpose_of_use=context.purpose_of_use,
+            reason=success_reason,
             correlation_id=context.correlation_id,
         )
-        return {
-            "contextId": context.context_id,
-            "status": context.status.value,
-            "expiresAt": context.expires_at.isoformat(),
-        }
+        return context
 
     async def _load_for_principal(
         self, principal: Principal, context_id: str
@@ -631,6 +706,158 @@ class PatientContextExtension(Extension):
         await self._emit_tool_outcome(principal, params.name, result)
         return result
 
+    async def _token_bound_context_id(
+        self, params: Any, principal: Principal, token: Any
+    ) -> str | None:
+        """Resolve a context id from the caller's token binding, or ``None``.
+
+        Returns ``None`` when there is nothing to bind (no token binding, or no
+        patient claim), so the caller falls back to the missing-handle error. A
+        present-but-unusable claim denies with ``PATIENT_NOT_AUTHORIZED``.
+
+        The binding reuses one ACTIVE context per (principal, patient, purpose)
+        while the token is valid. Closing a token-bound context is the client's
+        choice and a new context may follow on the next call; ``suspend`` and
+        ``revoke`` are operator holds that block the token for that patient and
+        purpose instead of being silently replaced. To end access entirely,
+        revoke the token (or API key).
+        """
+        binding = self._config.token_binding
+        claims = (token.claims or {}) if token is not None else {}
+        claim = claims.get(binding.patient_claim)
+        if not (isinstance(claim, str) and claim):
+            return None
+
+        reference = claim if claim.startswith("Patient/") else f"Patient/{claim}"
+        try:
+            patient = PatientRef(reference=reference)
+        except ValidationError:
+            await self._emit_best_effort(
+                action="tool.call",
+                outcome="denied",
+                principal=principal,
+                error_code=HMCPErrorCode.PATIENT_NOT_AUTHORIZED,
+                reason="token_patient_invalid",
+                tool=params.name,
+            )
+            raise hmcp_error(HMCPErrorCode.PATIENT_NOT_AUTHORIZED)
+
+        purpose = claims.get(binding.purpose_claim)
+        if not isinstance(purpose, str):
+            purpose = binding.default_purpose
+        if not (isinstance(purpose, str) and _PURPOSE_RE.fullmatch(purpose)):
+            await self._emit_best_effort(
+                action="tool.call",
+                outcome="denied",
+                principal=principal,
+                error_code=HMCPErrorCode.PATIENT_NOT_AUTHORIZED,
+                reason="purpose_invalid",
+                tool=params.name,
+            )
+            raise hmcp_error(HMCPErrorCode.PATIENT_NOT_AUTHORIZED)
+
+        key = (principal.client_id, principal.subject, patient.reference, purpose)
+        lock = self._token_binding_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._token_binding_locks[key] = lock
+        async with lock:
+            return await self._reuse_or_open_token_context(
+                params, principal, token, patient, purpose
+            )
+
+    async def _reuse_or_open_token_context(
+        self,
+        params: Any,
+        principal: Principal,
+        token: Any,
+        patient: PatientRef,
+        purpose: str,
+    ) -> str:
+        now = datetime.now(timezone.utc)
+        filters: dict[str, Any] = {
+            "patient_reference": patient.reference,
+            "client_id": principal.client_id,
+        }
+        if principal.subject is not None:
+            filters["subject"] = principal.subject
+        unavailable: MCPError | None = None
+        try:
+            existing = await self._config.store.find(**filters)
+        except Exception as exc:
+            self._log_exception(exc)
+            await self._emit_best_effort(
+                action="tool.call",
+                outcome="error",
+                principal=principal,
+                error_code=HMCPErrorCode.PATIENT_CONTEXT_UNAVAILABLE,
+                tool=params.name,
+            )
+            unavailable = hmcp_error(HMCPErrorCode.PATIENT_CONTEXT_UNAVAILABLE)
+        if unavailable is not None:
+            raise unavailable
+
+        suspended: PatientContext | None = None
+        revoked: PatientContext | None = None
+        for context in existing:
+            if context.principal != principal or context.purpose_of_use != purpose:
+                continue
+            if context.status is ContextStatus.ACTIVE and context.expires_at > now:
+                return context.context_id
+            if (
+                suspended is None
+                and context.status is ContextStatus.SUSPENDED
+                and context.expires_at > now
+            ):
+                suspended = context
+            elif revoked is None and context.status is ContextStatus.REVOKED:
+                revoked = context
+
+        # An operator hold on the same (principal, patient, purpose) blocks the
+        # token instead of being silently replaced by a fresh context. CLOSED
+        # and EXPIRED do not block: they are the client's or the clock's doing,
+        # so a new context may follow.
+        blocking = suspended if suspended is not None else revoked
+        if blocking is not None:
+            if blocking.status is ContextStatus.SUSPENDED:
+                await self._emit_best_effort(
+                    action="tool.call",
+                    outcome="denied",
+                    principal=principal,
+                    error_code=HMCPErrorCode.PATIENT_CONTEXT_SUSPENDED,
+                    reason="context_suspended",
+                    tool=params.name,
+                    context_id=blocking.context_id,
+                    patient_reference=blocking.patient.reference,
+                )
+                raise hmcp_error(HMCPErrorCode.PATIENT_CONTEXT_SUSPENDED)
+            await self._emit_best_effort(
+                action="tool.call",
+                outcome="denied",
+                principal=principal,
+                error_code=HMCPErrorCode.PATIENT_CONTEXT_REVOKED,
+                reason="context_revoked",
+                tool=params.name,
+                context_id=blocking.context_id,
+                patient_reference=blocking.patient.reference,
+            )
+            raise hmcp_error(HMCPErrorCode.PATIENT_CONTEXT_REVOKED)
+
+        expires_at: datetime | None = None
+        if token is not None and token.expires_at is not None:
+            token_expiry = datetime.fromtimestamp(token.expires_at, tz=timezone.utc)
+            ttl_expiry = now + timedelta(seconds=self._config.context_ttl_seconds)
+            expires_at = min(ttl_expiry, token_expiry)
+        context = await self._open_context(
+            principal=principal,
+            token=token,
+            patient=patient,
+            purpose_of_use=purpose,
+            success_reason="token_bound",
+            expires_at=expires_at,
+        )
+        return context.context_id
+
     async def _intercept_patient(
         self,
         params: Any,
@@ -643,16 +870,25 @@ class PatientContextExtension(Extension):
         if not isinstance(container, dict):
             container = {}
         context_id = container.get(META_CONTEXT_ID)
+        token_bound = False
         if not (isinstance(context_id, str) and context_id):
-            await self._emit_best_effort(
-                action="tool.call",
-                outcome="denied",
-                principal=principal,
-                error_code=HMCPErrorCode.PATIENT_CONTEXT_REQUIRED,
-                reason="missing_context_id",
-                tool=params.name,
-            )
-            raise hmcp_error(HMCPErrorCode.PATIENT_CONTEXT_REQUIRED)
+            token_bound_id: str | None = None
+            if self._config.token_binding is not None:
+                token_bound_id = await self._token_bound_context_id(
+                    params, principal, token
+                )
+            if token_bound_id is None:
+                await self._emit_best_effort(
+                    action="tool.call",
+                    outcome="denied",
+                    principal=principal,
+                    error_code=HMCPErrorCode.PATIENT_CONTEXT_REQUIRED,
+                    reason="missing_context_id",
+                    tool=params.name,
+                )
+                raise hmcp_error(HMCPErrorCode.PATIENT_CONTEXT_REQUIRED)
+            context_id = token_bound_id
+            token_bound = True
 
         unavailable: MCPError | None = None
         try:
@@ -744,19 +980,28 @@ class PatientContextExtension(Extension):
             )
             raise hmcp_error(HMCPErrorCode.PATIENT_CONTEXT_INVALID)
 
-        claim = (token.claims or {}).get("patient") if token else None
-        if isinstance(claim, str) and context.patient.reference != f"Patient/{claim}":
-            await self._emit_best_effort(
-                action="tool.call",
-                outcome="denied",
-                principal=principal,
-                error_code=HMCPErrorCode.PATIENT_NOT_AUTHORIZED,
-                reason="token_patient_mismatch",
-                tool=params.name,
-                context_id=context_id,
-                patient_reference=context.patient.reference,
+        claim_key = (
+            self._config.token_binding.patient_claim
+            if self._config.token_binding is not None
+            else "patient"
+        )
+        claim = (token.claims or {}).get(claim_key) if token else None
+        if not token_bound and isinstance(claim, str):
+            claim_reference = (
+                claim if claim.startswith("Patient/") else f"Patient/{claim}"
             )
-            raise hmcp_error(HMCPErrorCode.PATIENT_NOT_AUTHORIZED)
+            if context.patient.reference != claim_reference:
+                await self._emit_best_effort(
+                    action="tool.call",
+                    outcome="denied",
+                    principal=principal,
+                    error_code=HMCPErrorCode.PATIENT_NOT_AUTHORIZED,
+                    reason="token_patient_mismatch",
+                    tool=params.name,
+                    context_id=context_id,
+                    patient_reference=context.patient.reference,
+                )
+                raise hmcp_error(HMCPErrorCode.PATIENT_NOT_AUTHORIZED)
 
         unavailable = None
         try:

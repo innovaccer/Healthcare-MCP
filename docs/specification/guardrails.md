@@ -4,7 +4,7 @@ This document specifies HMCP guardrails: declarative, best-effort checks that th
 server applies to tool calls and reports back to the client in the result `_meta`.
 
 - **Base spec:** MCP `2026-07-28`.
-- **HMCP version:** 0.1.0.
+- **HMCP version:** 0.2.0.
 - **Extension identifier:** `com.innovaccer/hmcp-guardrails` (revision `"1"`).
 
 > **Note:** Every statement is marked **normative** (a protocol MUST/SHOULD, RFC
@@ -288,7 +288,9 @@ HMCP-defined checks. `BuiltinEvaluatorSpec` fields: `kind` (`"builtin"`), `name`
   identifier value uppercased. It flags every match of
   `\bPatient/([A-Za-z0-9\-.]{1,64})` and every match of an access-key identifier
   type (`is_access_key=True`), plus access-key `json_keys`, when the candidate is
-  not in `allowed`. A value matching the active patient produces no finding.
+  not in `allowed`. A value matching the active patient produces no finding. The
+  `Patient/<id>` pattern stops at `/`, so it matches only a bare id segment; see
+  [Limits of the reference set](#limits-of-the-reference-set).
 
 ### `cascade`
 
@@ -601,6 +603,11 @@ guarantee detection or removal.
 - `person_name` and `address` have no text patterns, so they only match when the
   string sits under a matching JSON key; free-text names rely on the prompt
   evaluator.
+- `patient_context_consistency` matches only `MRN`, `EMPI` and `Patient/<id>`
+  forms; it does not see a name, a date of birth or any other patient reference,
+  and its `Patient/<id>` match stops at `/`. A downstream server **MUST** validate
+  patient ids itself: a request such as `Patient/<ctx>/../<other>` is a
+  path-traversal issue the guardrail cannot see.
 - The prompt evaluator's recall depends on the model and must be measured on the
   deployer's own data.
 
@@ -799,10 +806,31 @@ server = HMCPServer(
 `GuardrailsConfig` fields: `definitions` (a sequence of
 `GuardrailDefinition`), `mandatory` (ids, default `()`), `llm` (an `LLMProvider`
 or `None`), `deid` (a `DeidentificationModel` or `None`), `vault` (a
-`MarkerVault`, default `InMemoryMarkerVault`) and `classifier` (a
-`ClassifierProvider` or `None`, default `None`). A prompt definition without an
+`MarkerVault`, default `InMemoryMarkerVault`), `classifier` (a
+`ClassifierProvider` or `None`, default `None`) and `summary_in_content`
+(`bool`, default `False`). A prompt definition without an
 `llm`, a deid definition without a `deid` model, or a classifier definition
 without a `classifier` provider, fails fast at construction.
+
+### `summary_in_content`
+
+**SDK behavior.** The report lives in the result `_meta`, which a client that does
+not understand the extension may ignore. `GuardrailsConfig.summary_in_content`
+(default `False`) makes the outcome readable in the result **content** too. When
+it is `True`, the extension appends one final `TextContent` to every result it
+inspected, including a blocked one:
+
+```text
+[HMCP guardrails] <id suffix> (<stage>): <verdict>[, N item(s)]; ...
+```
+
+`<id suffix>` is the text after the `/` in the guardrail id, `<stage>` is
+`input` or `output`, `<verdict>` is the report verdict, and `, N item(s)` is
+present only when the verdict carried findings. The summary carries verdicts and
+finding counts only — never matched text (the report itself holds no matched
+values) — and is ASCII only. With `summary_in_content` off, results stay
+byte-identical to the report-only behaviour. On a blocked result the summary is
+appended after the `Blocked by guardrail <id>` line.
 
 ## Client integration
 

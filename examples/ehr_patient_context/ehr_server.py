@@ -7,7 +7,9 @@ HMCP extensions that replace the sampling demos.
 * **Patient context** — the host (the client application, never the model)
   opens an opaque, server-minted handle for one patient. The handle is bound
   to the caller's token, and every patient-scoped tool call must carry it.
-  Patient-scoped tools call :func:`require_patient_context` to read it.
+  Patient-scoped tools call :func:`require_patient_context` to read it. A
+  gateway-minted token that carries a ``bound_patient`` claim can stand in for
+  the handle (token binding).
 * **Guardrails** — declarative definitions enforced server-side. They run on
   tool arguments (input stage) and tool results (output stage), and each call
   gets a report attached to the result's ``_meta`` so a client can see which
@@ -29,7 +31,7 @@ from mcp.server.auth.settings import AuthSettings
 
 from hmcp.server.guardrails import GuardrailsConfig
 from hmcp.server.hmcp_server import HMCPServer
-from hmcp.server.patient_context import PatientContextConfig
+from hmcp.server.patient_context import PatientContextConfig, TokenBinding
 from hmcp.shared.guardrails import (
     PATIENT_CONTEXT_CONSISTENCY_ID,
     REDACTION_PLACEHOLDER_WRITEBACK_ID,
@@ -119,7 +121,14 @@ def build_server() -> HMCPServer:
             resource_server_url=SERVER_URL,
             validate_token_resource=True,
         ),
-        patient_context=PatientContextConfig(),
+        patient_context=PatientContextConfig(
+            # A gateway-minted token carries a ``bound_patient`` claim; a
+            # patient-scoped call with no handle is opened (or reused) for that
+            # patient, through the same policy and audit path as an explicit
+            # open. SMART launch tokens carry ``patient`` but no ``bound_patient``,
+            # so they still need an explicit handle.
+            token_binding=TokenBinding(patient_claim="bound_patient"),
+        ),
         guardrails=GuardrailsConfig(
             definitions=[
                 patient_context_consistency(),

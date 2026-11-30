@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
+### Added
+- **A tool-scope resolver for proxies and gateways.** `HMCPServer` accepts
+  `tool_scope_resolver`, a callable that decides a tool's patient scope at call
+  time, for servers that forward to downstream servers and never call `add_tool`.
+  The public `HMCPServer.resolve_tool_scope(name)` resolves in order: the scope
+  stamped into a locally registered tool's `_meta`, then the resolver, then the
+  configured `default_tool_scope`. A resolver value outside
+  `"patient" | "population" | "none"`, or a resolver that raises, is logged and
+  treated as `"patient"` (fail closed); a resolver that returns `None` declines to
+  decide. A resolver without a configured `patient_context` raises `ValueError`.
+  `hmcp.server.stamp_patient_scope(tool, scope)` returns a copy of a tool with the
+  scope written into its `_meta`, so a proxy's `list_tools` advertises exactly the
+  scope the resolver enforces.
+- **Token-bound patient context.** `PatientContextConfig` accepts a
+  `TokenBinding(patient_claim="patient", purpose_claim="purpose_of_use",
+  default_purpose=None)`. When a patient-scoped call carries no context handle and
+  the caller's token carries the patient claim, the extension opens or reuses a
+  context for that patient through the same policy and audit path as an explicit
+  `hmcp/patientContext/open` (audit reason `token_bound`), with expiry capped at
+  the token's expiry. Concurrent first calls create one context; reuse is keyed on
+  (principal, patient, purpose). An unexpired suspended context blocks the call
+  with `PATIENT_CONTEXT_SUSPENDED` (`-31004`) and a revoked one with
+  `PATIENT_CONTEXT_REVOKED` (`-31003`), with no new context, while closed or
+  expired contexts allow a new one. Revoking the token (or key) ends access. The
+  extension advertises `tokenBinding: true` in its settings when configured, and
+  the handle-mismatch guard uses the configured claim.
+- **A readable guardrail summary in tool content.** `GuardrailsConfig` accepts
+  `summary_in_content` (default `False`). When `True`, a final `TextContent`
+  line `[HMCP guardrails] <id suffix> (<stage>): <verdict>[, N item(s)]; ...` is
+  appended to every inspected result, including blocked ones, for clients that
+  ignore `_meta`. The summary carries verdicts and finding counts only, never
+  matched text.
+
+### Changed
+- **The patient-context-consistency guardrail's limits are documented.** Its
+  builtin evaluator matches only `MRN`, `EMPI` and `Patient/<id>` forms, and the
+  `Patient/<id>` match stops at `/`, so a downstream server must validate patient
+  ids itself: a request such as `Patient/<ctx>/../<other>` is a downstream
+  path-traversal issue the guardrail cannot see.
+- **The patient-context extension revision stays `"1"`.** Token-bound patient
+  context is additive; it is advertised by the `tokenBinding` settings key, not by
+  a new revision.
+
+### Security
+- **Token-bound access is only as strong as the token.** The patient claim MUST
+  come from a trusted issuer (a SMART launch or a gateway-minted key); HMCP reads
+  it but does not itself verify the token. Revoking the token or key ends access,
+  and suspend and revoke remain operator holds that block the token for that
+  patient and purpose.
+
+### Bumped
+- Project version `0.1.0` → `0.2.0`.
+
 ## [0.1.0] - 2026-11-10
 
 HMCP 0.1.0 is a breaking protocol change: it moves to `mcp>=2.3.0,<2.4` and MCP spec

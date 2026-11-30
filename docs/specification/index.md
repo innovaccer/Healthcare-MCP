@@ -2,7 +2,7 @@
 
 Healthcare Model Context Protocol (HMCP) is Innovaccer's open-source healthcare
 extension of the base [Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28).
-HMCP **0.1.0** targets MCP spec **2026-07-28** and adds two reverse-DNS extensions plus
+HMCP **0.2.0** targets MCP spec **2026-07-28** and adds two reverse-DNS extensions plus
 authentication guidance:
 
 - **[Patient context](./patient-context.md):** extension identifier
@@ -45,7 +45,11 @@ that every patient-scoped tool call carries in request
 `_meta["com.innovaccer/hmcp-patient-context"]`. Patient-scoped tools fail closed without a
 usable context.
 
-[Patient Context](./patient-context.md)
+[Patient Context](./patient-context.md) — including
+[token-bound patient context](./patient-context.md#token-bound-patient-context) for a
+gateway-minted token that stands in for the handle, and
+[proxies and gateways](./patient-context.md#proxies-and-gateways) for a server that
+forwards tools and resolves their scopes.
 
 ## Guardrails
 
@@ -55,7 +59,9 @@ each guardrail in the result `_meta`, and can require a guardrail the server can
 The definition schema, evaluator kinds, actions, negotiation and reference guardrails are
 specified in:
 
-[Guardrails](./guardrails.md)
+[Guardrails](./guardrails.md) — including the readable
+[`summary_in_content`](./guardrails.md#summary_in_content) summary for clients that ignore
+`_meta`.
 
 ## Authentication and scopes
 
