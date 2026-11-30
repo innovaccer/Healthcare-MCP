@@ -35,7 +35,7 @@ from mcp.server.auth.provider import OAuthAuthorizationServerProvider, TokenVeri
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.extension import Extension
 from mcp.server.mcpserver import MCPServer
-from mcp.types import Icon, ToolAnnotations
+from mcp.types import Icon, Tool, ToolAnnotations
 
 from hmcp.server.guardrails import GuardrailsConfig, GuardrailsExtension
 from hmcp.server.patient_context import (
@@ -91,6 +91,7 @@ class HMCPServer(MCPServer):
         extensions: Sequence[Extension] | None = None,
         patient_context: PatientContextConfig | None = None,
         guardrails: GuardrailsConfig | None = None,
+        tool_scope_resolver: Callable[[str], ToolPatientScope | None] | None = None,
         **kwargs: Any,
     ) -> None:
         # Tools passed to the MCPServer constructor bypass add_tool, so their
@@ -102,6 +103,14 @@ class HMCPServer(MCPServer):
                 "configured, not via the MCPServer 'tools=' argument: 'tools=' "
                 "bypasses add_tool, so the advertised patient scope would differ "
                 "from the enforced scope."
+            )
+
+        # A resolver only means anything with patient context configured: without
+        # it there is no scope to resolve and no interceptor to enforce one.
+        if tool_scope_resolver is not None and patient_context is None:
+            raise ValueError(
+                "tool_scope_resolver requires a configured patient_context; "
+                "construct HMCPServer(..., patient_context=PatientContextConfig(...))"
             )
 
         # Enforce RFC 8707 audience binding by default, without model_copy (which
@@ -123,6 +132,7 @@ class HMCPServer(MCPServer):
         # Patient context is set up before super().__init__ so add_tool (which the
         # SDK may call while initializing) can already see the configuration.
         self._patient_context_config = patient_context
+        self._tool_scope_resolver = tool_scope_resolver
         self._patient_context_extension = (
             PatientContextExtension(patient_context, scope_for=self._scope_for)
             if patient_context is not None
@@ -256,8 +266,24 @@ class HMCPServer(MCPServer):
 
         return decorator
 
-    def _scope_for(self, name: str) -> ToolPatientScope:
-        """Return the scope registered for ``name`` (advertised == enforced)."""
+    def resolve_tool_scope(self, name: str) -> ToolPatientScope:
+        """Return the effective patient scope for tool ``name``.
+
+        Resolution order:
+
+        1. the scope stamped into a locally registered tool's ``_meta`` by
+           :meth:`add_tool` (authoritative: advertised == enforced);
+        2. ``tool_scope_resolver(name)`` when one was supplied and returns a
+           scope. A value outside ``"patient" | "population" | "none"``, or a
+           resolver that raises, is logged and treated as ``"patient"`` (fail
+           closed); a resolver that returns ``None`` declines to decide;
+        3. the configured ``default_tool_scope``, or ``"patient"`` when no
+           patient context is configured.
+
+        A proxy or gateway that forwards to downstream servers and never calls
+        :meth:`add_tool` supplies ``tool_scope_resolver`` so forwarded tools are
+        not all silently given the config default.
+        """
         config: PatientContextConfig | None = getattr(
             self, "_patient_context_config", None
         )
@@ -269,7 +295,39 @@ class HMCPServer(MCPServer):
             nested = tool.meta.get(PATIENT_CONTEXT_EXTENSION)
             if isinstance(nested, dict) and META_SCOPE in nested:
                 return nested[META_SCOPE]
+        resolver = getattr(self, "_tool_scope_resolver", None)
+        if resolver is not None:
+            try:
+                resolved = resolver(name)
+            except Exception as exc:
+                # Never log the exception message or the tool arguments: either
+                # may carry PHI. The tool name and exception type are enough.
+                logger.error(
+                    "tool_scope_resolver raised %s for tool %r; "
+                    "treating the tool as patient-scoped",
+                    type(exc).__name__,
+                    name,
+                )
+                return "patient"
+            if resolved is not None:
+                # Check the type first: a non-str value's __eq__ could raise
+                # (and escape as -32603) if it reached the `in` test.
+                if (
+                    not isinstance(resolved, str)
+                    or resolved not in _VALID_PATIENT_SCOPES
+                ):
+                    logger.error(
+                        "tool_scope_resolver returned an invalid scope for tool "
+                        "%r; treating the tool as patient-scoped",
+                        name,
+                    )
+                    return "patient"
+                return resolved
         return default
+
+    def _scope_for(self, name: str) -> ToolPatientScope:
+        """Internal alias of :meth:`resolve_tool_scope` (given to extensions)."""
+        return self.resolve_tool_scope(name)
 
     # -- transport -------------------------------------------------------
 
@@ -291,3 +349,26 @@ class HMCPServer(MCPServer):
     def sse_app(self, *args: Any, **kwargs: Any) -> Any:
         """HTTP+SSE is not offered by HMCP; always raises ``ValueError``."""
         raise ValueError(_SSE_UNSUPPORTED_MESSAGE)
+
+
+def stamp_patient_scope(tool: Tool, scope: ToolPatientScope) -> Tool:
+    """Return a copy of ``tool`` advertising ``scope`` in its ``_meta``.
+
+    The scope is written under
+    ``_meta[PATIENT_CONTEXT_EXTENSION][META_SCOPE]`` using the same constants
+    :meth:`HMCPServer.add_tool` uses, so a tool advertised this way is enforced
+    with the same scope at call time.
+
+    A proxy's ``list_tools`` should stamp each forwarded tool with the same
+    resolver it passes as ``tool_scope_resolver``, so advertised == enforced.
+    The input ``tool`` is never mutated: all other ``_meta`` keys and all other
+    nested keys are preserved on the returned copy. ``scope`` must be one of
+    ``"patient" | "population" | "none"`` or a ``ValueError`` is raised.
+    """
+    if scope not in _VALID_PATIENT_SCOPES:
+        raise ValueError(f"scope must be one of {_VALID_PATIENT_SCOPES}; got {scope!r}")
+    meta = dict(tool.meta or {})
+    nested = dict(meta.get(PATIENT_CONTEXT_EXTENSION) or {})
+    nested[META_SCOPE] = scope
+    meta[PATIENT_CONTEXT_EXTENSION] = nested
+    return tool.model_copy(update={"meta": meta})

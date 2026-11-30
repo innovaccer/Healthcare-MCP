@@ -23,6 +23,11 @@ from demo_auth import SERVER_URL
 # DEMO ONLY: the bearer token for synthetic Patient/test-0001.
 DEMO_TOKEN = "demo-token-test-0001"
 
+# DEMO ONLY: a gateway-minted token that also carries a ``bound_patient`` claim.
+# The server's ``TokenBinding`` opens (or reuses) a context for that patient when
+# a patient-scoped call carries no handle.
+DEMO_TOKEN_BOUND = "demo-token-test-0001-token-bound"
+
 # The example-local guardrail the client asks the server to enforce.
 PHI_PATTERN_GUARDRAIL = "com.example.ehr-demo/phi-patterns"
 
@@ -45,8 +50,16 @@ def _guardrail_summary(result: Any) -> str:
     )
 
 
-async def run_demo(connector: HMCPClientConnector) -> list[str]:
-    """Connect, run every demo step, disconnect, and return the printed lines."""
+async def run_demo(
+    connector: HMCPClientConnector,
+    bound_connector: HMCPClientConnector,
+) -> list[str]:
+    """Connect, run every demo step, disconnect, and return the printed lines.
+
+    ``connector`` uses a SMART launch token, which must carry an explicit handle;
+    ``bound_connector`` uses a gateway-minted, token-bound token that may call a
+    patient-scoped tool with no handle.
+    """
 
     lines: list[str] = []
 
@@ -117,6 +130,25 @@ async def run_demo(connector: HMCPClientConnector) -> list[str]:
             await connector.call_tool("get_medications", patient_context=handle)
         except MCPError as exc:
             emit(f"9. get_medications after close: MCPError {exc.code} {exc.message}")
+
+        # 10. A gateway-minted token can stand in for the handle: the
+        #     ``bound_patient`` claim names the patient, so a call with NO handle
+        #     is opened through the same policy and audit path as an explicit
+        #     open. The SMART launch token has no such claim, so the same call
+        #     with it still needs an explicit handle.
+        await bound_connector.connect()
+        try:
+            result = await bound_connector.call_tool("get_medications")
+            emit(f"10. get_medications token-bound: {result.content[0].text}")
+        finally:
+            await bound_connector.cleanup()
+        try:
+            await connector.call_tool("get_medications")
+        except MCPError as exc:
+            emit(
+                "10. get_medications without context (SMART token): "
+                f"MCPError {exc.code} {exc.message}"
+            )
     finally:
         await connector.cleanup()
 
@@ -128,7 +160,11 @@ async def main() -> None:
         SERVER_URL,
         headers={"Authorization": f"Bearer {DEMO_TOKEN}"},
     )
-    for line in await run_demo(connector):
+    bound_connector = HMCPClientConnector(
+        SERVER_URL,
+        headers={"Authorization": f"Bearer {DEMO_TOKEN_BOUND}"},
+    )
+    for line in await run_demo(connector, bound_connector):
         print(line)
 
 

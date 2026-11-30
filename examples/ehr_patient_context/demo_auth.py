@@ -4,7 +4,7 @@ An HMCP server authenticates every request the same way an MCP server does:
 it asks a :class:`~mcp.server.auth.provider.TokenVerifier` to turn the bearer
 token into an :class:`~mcp.server.auth.provider.AccessToken`. In production
 that verifier would validate a signed JWT or call a token-introspection
-endpoint. Here two static tokens stand in for a real identity provider so the
+endpoint. Here three static tokens stand in for a real identity provider so the
 demo runs with no external service.
 
 DEMO ONLY: the tokens below are constants committed to this repository. They
@@ -12,6 +12,8 @@ grant access to synthetic patients only. Never ship static tokens like these.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 
@@ -24,25 +26,41 @@ SERVER_URL = "http://127.0.0.1:8050/mcp"
 # The issuer of the demo tokens (a real deployment would validate this too).
 DEMO_ISSUER = "https://auth.example.com"
 
-# DEMO ONLY: two static bearer tokens, one per synthetic patient. The
-# ``patient`` claim is the patient this token is scoped to; SmartLaunchPolicy
-# reads it before allowing a patient context to be opened.
-DEMO_TOKENS: dict[str, dict[str, str]] = {
+# DEMO ONLY: static bearer tokens over synthetic patients. The ``patient`` claim
+# is the SMART patient a token is scoped to; SmartLaunchPolicy reads it before
+# allowing a patient context to be opened.
+#
+# ``demo-token-test-0001-token-bound`` additionally carries ``bound_patient`` and
+# ``purpose_of_use``. The server configures
+# ``TokenBinding(patient_claim="bound_patient")``, so a patient-scoped call that
+# carries no context handle is opened for the patient named by ``bound_patient``.
+# The two SMART tokens above have no ``bound_patient`` claim, so they are not
+# token-bound and still need an explicit handle.
+DEMO_TOKENS: dict[str, dict[str, Any]] = {
     "demo-token-test-0001": {
         "client_id": "ehr-demo-app",
         "subject": "dr-demo",
-        "patient": "test-0001",
+        "claims": {"patient": "test-0001"},
     },
     "demo-token-test-0002": {
         "client_id": "ehr-demo-app",
         "subject": "dr-demo",
-        "patient": "test-0002",
+        "claims": {"patient": "test-0002"},
+    },
+    "demo-token-test-0001-token-bound": {
+        "client_id": "ehr-gateway",
+        "subject": "dr-demo",
+        "claims": {
+            "patient": "test-0001",
+            "bound_patient": "test-0001",
+            "purpose_of_use": "TREAT",
+        },
     },
 }
 
 
 class DemoTokenVerifier(TokenVerifier):
-    """Recognise the two static demo tokens and reject everything else.
+    """Recognise the static demo tokens and reject everything else.
 
     HMCP (via the MCP SDK) calls :meth:`verify_token` for every HTTP request.
     Returning ``None`` rejects the request; returning an ``AccessToken``
@@ -62,5 +80,5 @@ class DemoTokenVerifier(TokenVerifier):
             scopes=["patient/*.rs"],
             resource=SERVER_URL,
             subject=record["subject"],
-            claims={"iss": DEMO_ISSUER, "patient": record["patient"]},
+            claims={"iss": DEMO_ISSUER, **record["claims"]},
         )

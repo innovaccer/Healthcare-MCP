@@ -51,6 +51,11 @@ class GuardrailsConfig:
     anything the client requires). ``llm``, ``deid`` and ``classifier`` are only
     needed when a definition uses a prompt, deid or classifier evaluator; a
     missing provider fails fast at extension construction.
+
+    ``summary_in_content`` appends a one-line human-readable summary of what the
+    guardrails did to each result's ``content`` (last item). It is off by
+    default so results stay byte-identical to the report-only behaviour; clients
+    that ignore ``_meta`` can opt in to show the summary.
     """
 
     definitions: Sequence[GuardrailDefinition]
@@ -59,6 +64,7 @@ class GuardrailsConfig:
     deid: DeidentificationModel | None = None
     vault: MarkerVault = field(default_factory=InMemoryMarkerVault)
     classifier: ClassifierProvider | None = None
+    summary_in_content: bool = False
 
 
 class GuardrailsExtension(Extension):
@@ -146,7 +152,7 @@ class GuardrailsExtension(Extension):
             )
             report.append(entry)
             if self._is_blocking(entry, definition):
-                return self._blocked(definition, report)
+                return self._blocked(definition, report, self._summary(report))
 
         result = await call_next(ctx)
         if not isinstance(result, CallToolResult):
@@ -162,22 +168,27 @@ class GuardrailsExtension(Extension):
             )
             report.append(entry)
             if self._is_blocking(entry, definition):
-                return self._blocked(definition, report)
+                return self._blocked(definition, report, self._summary(report))
 
         if report:
-            result = result.model_copy(
-                update={
-                    "meta": {
-                        **(result.meta or {}),
-                        GUARDRAILS_EXTENSION: {
-                            META_REPORT: [
-                                entry.model_dump(by_alias=True, mode="json")
-                                for entry in report
-                            ]
-                        },
-                    }
+            update: dict[str, Any] = {
+                "meta": {
+                    **(result.meta or {}),
+                    GUARDRAILS_EXTENSION: {
+                        META_REPORT: [
+                            entry.model_dump(by_alias=True, mode="json")
+                            for entry in report
+                        ]
+                    },
                 }
-            )
+            }
+            summary = self._summary(report)
+            if summary is not None:
+                update["content"] = [
+                    *result.content,
+                    TextContent(type="text", text=summary),
+                ]
+            result = result.model_copy(update=update)
         elif result.meta and GUARDRAILS_EXTENSION in result.meta:
             # No guardrail applied: a tool must never be able to forge anything
             # under the extension key, so strip any tool-supplied value.
@@ -255,14 +266,38 @@ class GuardrailsExtension(Extension):
             and definition.failure_mode == "closed"
         )
 
+    def _summary(self, report: Sequence[GuardrailReportEntry]) -> str | None:
+        """One-line human-readable summary of the report, or ``None``.
+
+        ``None`` when ``summary_in_content`` is off or the report is empty, so
+        the default result is byte-identical to the report-only behaviour. The
+        summary carries verdicts and finding counts only -- never matched text
+        (the report itself holds no matched values) -- and is ASCII only.
+        """
+        if not self._config.summary_in_content or not report:
+            return None
+        parts: list[str] = []
+        for entry in report:
+            suffix = entry.id.rsplit("/", 1)[-1]
+            part = f"{suffix} ({entry.stage}): {entry.verdict.value}"
+            if entry.findings > 0:
+                part += f", {entry.findings} item(s)"
+            parts.append(part)
+        return "[HMCP guardrails] " + "; ".join(parts)
+
     @staticmethod
     def _blocked(
-        definition: GuardrailDefinition, report: Sequence[GuardrailReportEntry]
+        definition: GuardrailDefinition,
+        report: Sequence[GuardrailReportEntry],
+        summary: str | None = None,
     ) -> CallToolResult:
+        content = [
+            TextContent(type="text", text=f"Blocked by guardrail {definition.id}")
+        ]
+        if summary is not None:
+            content.append(TextContent(type="text", text=summary))
         return CallToolResult(
-            content=[
-                TextContent(type="text", text=f"Blocked by guardrail {definition.id}")
-            ],
+            content=content,
             is_error=True,
             meta={
                 GUARDRAILS_EXTENSION: {

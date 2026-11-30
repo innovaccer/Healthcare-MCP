@@ -17,7 +17,7 @@ longer ask the host to run an LLM. In its place this demo shows:
 Everything uses synthetic data. The example requires no network access and no
 LLM.
 
-> **Warning:** `demo_auth.py` contains two static bearer tokens committed to
+> **Warning:** `demo_auth.py` contains three static bearer tokens committed to
 > the repository. They are not secrets and must never be used outside a local
 > demo. A real deployment validates a signed token in `verify_token`.
 >
@@ -57,6 +57,8 @@ python examples/ehr_patient_context/ehr_client.py
 | 8 | `get_medications without context: MCPError -31001 ...` | A patient-scoped tool called with no context handle. `-31001` is `PATIENT_CONTEXT_REQUIRED`. |
 | 9 | `closed context` | The host closed the patient context. Its handle is now in a terminal state and cannot be reused. |
 | 9 | `get_medications after close: MCPError -31002 ...` | The context was closed, so reusing its handle fails. `-31002` is `PATIENT_CONTEXT_INVALID`. |
+| 10 | `get_medications token-bound: Medications for test-0001: ...` | A gateway-minted token that carries a `bound_patient` claim calls a patient-scoped tool with **no handle**. The server opens (or reuses) a context for that patient through the same policy and audit path as an explicit open. |
+| 10 | `get_medications without context (SMART token): MCPError -31001 ...` | The SMART launch token carries no `bound_patient` claim, so it is not token-bound: the same call with it still needs an explicit handle. `-31001` is `PATIENT_CONTEXT_REQUIRED`. |
 
 The example distinguishes two shapes of failure:
 
@@ -64,6 +66,25 @@ The example distinguishes two shapes of failure:
   text saying which guardrail blocked it (lines 4 and 5).
 - **An HMCP access error** is a JSON-RPC error, surfaced on the client as an
   `MCPError` with an HMCP code (lines 6–9).
+
+## Token-bound patient context
+
+`ehr_server.py` configures `PatientContextConfig(token_binding=TokenBinding(patient_claim="bound_patient"))`.
+A gateway can hand an off-the-shelf MCP client a token that is already bound to one
+patient. When a patient-scoped call carries no context handle and the caller's token
+carries the configured claim, the server opens (or reuses) a context for that patient
+through the same policy and audit path as an explicit `open`, with the success audit
+reason `token_bound`. The context expires no later than the token.
+
+`demo_auth.py` has three tokens. The two SMART launch tokens carry only a `patient`
+claim, which the default `SmartLaunchPolicy` reads when an explicit context is opened.
+The gateway token, `demo-token-test-0001-token-bound`, additionally carries
+`bound_patient` and `purpose_of_use`, so it is the one that is token-bound. Because the
+SMART tokens have no `bound_patient` claim, line 10 shows the same no-handle call still
+failing with `-31001` when it uses a SMART launch token.
+
+To end access for a token-bound patient, revoke the token (or API key), or revoke the
+context key; closing a token-bound context only makes the next call open a new one.
 
 ## Guardrails in this example
 
