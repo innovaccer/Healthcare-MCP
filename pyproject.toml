@@ -43,7 +43,7 @@ dependencies = [
     # Cap mcp at the next minor: HMCP builds on mcp.server.extension, a public API
     # that is new in mcp 2.x and may change in a minor release, so a minor bump
     # needs review.
-    "mcp>=2.3.0,<2.4",
+    "mcp>=2.3.0,<2.5",
     "httpx2>=2.16,<3",
     "pydantic>=2.12,<3",
 ]
